@@ -1,0 +1,595 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p src/main/kotlin/com/example/pet
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FloatingPet"
+          EOF_FILE
+          cat > build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.5.2'
+              id 'org.jetbrains.kotlin.android' version '1.9.24'
+          }
+
+          android {
+              namespace 'com.example.pet'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.example.pet'
+                  minSdk 26
+                  targetSdk 33
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          EOF_FILE
+          cat > src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="Floating Pet"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".PetService"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > src/main/kotlin/com/example/pet/MainActivity.kt <<'EOF_FILE'
+          package com.example.pet
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+
+                  layout.addView(TextView(this).apply {
+                      text = "Floating Pet"
+                      textSize = 26f
+                      gravity = Gravity.CENTER
+                  })
+                  layout.addView(TextView(this).apply {
+                      text = "Tap the pet to transform. Drag it to move."
+                      gravity = Gravity.CENTER
+                      setPadding(0, pad / 2, 0, pad)
+                  })
+
+                  addButton(layout, "1. Allow floating window") {
+                      val intent = Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:$packageName")
+                      )
+                      startActivity(intent)
+                  }
+                  addButton(layout, "2. Show pet") {
+                      if (Settings.canDrawOverlays(this)) {
+                          startForegroundService(Intent(this, PetService::class.java))
+                      } else {
+                          Toast.makeText(this, "Please do step 1 first", Toast.LENGTH_LONG).show()
+                      }
+                  }
+                  addButton(layout, "Hide pet") {
+                      stopService(Intent(this, PetService::class.java))
+                  }
+
+                  setContentView(layout)
+              }
+
+              private fun addButton(parent: LinearLayout, label: String, onClick: () -> Unit) {
+                  val b = Button(this)
+                  b.text = label
+                  b.setOnClickListener { onClick() }
+                  parent.addView(b)
+              }
+          }
+          EOF_FILE
+          cat > src/main/kotlin/com/example/pet/PetService.kt <<'EOF_FILE'
+          package com.example.pet
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.WindowManager
+
+          class PetService : Service() {
+
+              private var wm: WindowManager? = null
+              private var pet: PetView? = null
+              private var params: WindowManager.LayoutParams? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val channel = NotificationChannel(
+                      "pet", "Floating pet", NotificationManager.IMPORTANCE_LOW
+                  )
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                  val notification = Notification.Builder(this, "pet")
+                      .setContentTitle("Floating pet is running")
+                      .setSmallIcon(android.R.drawable.star_on)
+                      .build()
+                  startForeground(1, notification)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (!Settings.canDrawOverlays(this)) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (pet == null) addPet()
+                  return START_STICKY
+              }
+
+              private fun addPet() {
+                  val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = 100
+                  lp.y = 600
+
+                  val view = PetView(this)
+                  view.onMove = { dx, dy ->
+                      lp.x += dx
+                      lp.y += dy
+                      manager.updateViewLayout(view, lp)
+                  }
+                  manager.addView(view, lp)
+
+                  wm = manager
+                  params = lp
+                  pet = view
+              }
+
+              override fun onDestroy() {
+                  pet?.let { wm?.removeView(it) }
+                  pet = null
+                  super.onDestroy()
+              }
+          }
+          EOF_FILE
+          cat > src/main/kotlin/com/example/pet/PetView.kt <<'EOF_FILE'
+          package com.example.pet
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.ColorMatrix
+          import android.graphics.ColorMatrixColorFilter
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.os.SystemClock
+          import android.util.Base64
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewConfiguration
+          import kotlin.math.PI
+          import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.math.max
+          import kotlin.math.roundToInt
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          class PetView(context: Context) : View(context) {
+
+              // Called while dragging: (dx, dy) in screen pixels.
+              var onMove: ((Int, Int) -> Unit)? = null
+
+              // ---- Settings you can tweak -------------------------------------
+              private val pixelScale = 1.6f          // size of one sprite pixel (x screen density)
+              private val transformMs = 2200L        // length of the transformation
+              private val beastHoldMs = 9000L        // how long beast mode lasts before reverting
+              private val greenEyeX = 17             // glowing eye position, in sprite pixels
+              private val greenEyeY = 19
+              private val blueEyeX = 26              // eye-patch glow position
+              private val blueEyeY = 20
+              // -----------------------------------------------------------------
+
+              private enum class Mode { NORMAL, TO_BEAST, BEAST, TO_NORMAL }
+
+              private class Particle(
+                  var x: Float, var y: Float,
+                  var vx: Float, var vy: Float,
+                  var life: Float, val color: Int
+              )
+
+              private val sprite: Bitmap
+              private val sw: Int
+              private val sh: Int
+              private val px: Float
+              private val pad: Float
+
+              private var mode = Mode.NORMAL
+              private var modeStart = SystemClock.uptimeMillis()
+              private var burstDone = false
+              private var lastFrame = SystemClock.uptimeMillis()
+
+              private var jitterX = 0f
+              private var jitterY = 0f
+              private var jitterAt = 0L
+
+              private val particles = ArrayList<Particle>()
+
+              private val spritePaint = Paint().apply { isFilterBitmap = false; isAntiAlias = false }
+              private val fxPaint = Paint().apply { isAntiAlias = false; style = Paint.Style.FILL }
+              private val tintMatrix = ColorMatrix()
+
+              private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+              private var downX = 0f
+              private var downY = 0f
+              private var lastX = 0f
+              private var lastY = 0f
+              private var dragging = false
+
+              init {
+                  val bytes = Base64.decode(SpriteData.NORMAL, Base64.DEFAULT)
+                  val opts = BitmapFactory.Options().apply { inScaled = false }
+                  sprite = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                  sw = sprite.width
+                  sh = sprite.height
+                  px = pixelScale * resources.displayMetrics.density
+                  pad = 6 * px
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  setMeasuredDimension(
+                      (sw * px + 2 * pad).roundToInt(),
+                      (sh * px + 2 * pad).roundToInt()
+                  )
+              }
+
+              // ---------------- state ----------------
+
+              private fun startTransform(toBeast: Boolean, now: Long) {
+                  mode = if (toBeast) Mode.TO_BEAST else Mode.TO_NORMAL
+                  modeStart = now
+                  burstDone = false
+              }
+
+              private fun onTap() {
+                  val now = SystemClock.uptimeMillis()
+                  when (mode) {
+                      Mode.NORMAL -> startTransform(true, now)
+                      Mode.BEAST -> startTransform(false, now)
+                      else -> {}
+                  }
+              }
+
+              private fun update(now: Long) {
+                  val elapsed = now - modeStart
+                  when (mode) {
+                      Mode.TO_BEAST -> if (elapsed >= transformMs) { mode = Mode.BEAST; modeStart = now }
+                      Mode.BEAST -> if (elapsed >= beastHoldMs) startTransform(false, now)
+                      Mode.TO_NORMAL -> if (elapsed >= transformMs) { mode = Mode.NORMAL; modeStart = now }
+                      Mode.NORMAL -> {}
+                  }
+              }
+
+              // 0 = normal look, 1 = full beast look
+              private fun beastAmount(now: Long): Float {
+                  val p = ((now - modeStart).toFloat() / transformMs).coerceIn(0f, 1f)
+                  val smooth = p * p * (3 - 2 * p)
+                  return when (mode) {
+                      Mode.NORMAL -> 0f
+                      Mode.TO_BEAST -> smooth
+                      Mode.BEAST -> 1f
+                      Mode.TO_NORMAL -> 1f - smooth
+                  }
+              }
+
+              private fun transformProgress(now: Long): Float =
+                  ((now - modeStart).toFloat() / transformMs).coerceIn(0f, 1f)
+
+              private fun isTransforming() = mode == Mode.TO_BEAST || mode == Mode.TO_NORMAL
+
+              // ---------------- helpers ----------------
+
+              private fun tintFilter(amount: Float): ColorMatrixColorFilter {
+                  val a = amount.coerceIn(0f, 1f)
+                  tintMatrix.set(
+                      floatArrayOf(
+                          1f + 0.35f * a, 0f, 0f, 0f, 25f * a,
+                          0f, 1f - 0.5f * a, 0f, 0f, 0f,
+                          0f, 0f, 1f - 0.5f * a, 0f, 0f,
+                          0f, 0f, 0f, 1f, 0f
+                      )
+                  )
+                  return ColorMatrixColorFilter(tintMatrix)
+              }
+
+              private fun flatFilter(r: Int, g: Int, b: Int): ColorMatrixColorFilter {
+                  tintMatrix.set(
+                      floatArrayOf(
+                          0f, 0f, 0f, 0f, r.toFloat(),
+                          0f, 0f, 0f, 0f, g.toFloat(),
+                          0f, 0f, 0f, 0f, b.toFloat(),
+                          0f, 0f, 0f, 1f, 0f
+                      )
+                  )
+                  return ColorMatrixColorFilter(tintMatrix)
+              }
+
+              private fun emitParticles(count: Int) {
+                  val cx = pad + sw * px / 2
+                  val cy = pad + sh * px * 0.45f
+                  val colors = intArrayOf(0xFFFF2A2A.toInt(), 0xFFFF7A1A.toInt(), 0xFFFFD23F.toInt(), 0xFFFFFFFF.toInt())
+                  repeat(count) {
+                      val angle = Random.nextFloat() * 2f * PI.toFloat()
+                      val speed = (80f + Random.nextFloat() * 260f) * resources.displayMetrics.density / 3f
+                      particles.add(
+                          Particle(
+                              cx + (Random.nextFloat() - 0.5f) * sw * px * 0.6f,
+                              cy + (Random.nextFloat() - 0.5f) * sh * px * 0.5f,
+                              kotlin.math.cos(angle) * speed,
+                              sin(angle) * speed - 40f,
+                              0.6f + Random.nextFloat() * 0.6f,
+                              colors[Random.nextInt(colors.size)]
+                          )
+                      )
+                  }
+              }
+
+              private fun updateParticles(dt: Float) {
+                  val it = particles.iterator()
+                  while (it.hasNext()) {
+                      val p = it.next()
+                      p.x += p.vx * dt
+                      p.y += p.vy * dt
+                      p.vy += 120f * dt
+                      p.life -= dt
+                      if (p.life <= 0f) it.remove()
+                  }
+              }
+
+              // ---------------- drawing ----------------
+
+              override fun onDraw(canvas: Canvas) {
+                  val now = SystemClock.uptimeMillis()
+                  val dt = ((now - lastFrame) / 1000f).coerceIn(0f, 0.1f)
+                  lastFrame = now
+                  update(now)
+
+                  val t = now / 1000f
+                  val b = beastAmount(now)
+                  val transforming = isTransforming()
+                  val p = transformProgress(now)
+
+                  // gentle floating bob, snapped to whole sprite pixels for a pixel-art feel
+                  val bob = (sin(t * 2.4f) * 1.6f).roundToInt() * px
+
+                  // shake while transforming
+                  var shakeX = 0f
+                  var shakeY = 0f
+                  if (transforming) {
+                      val strength = sin(p * PI.toFloat()) * 2.2f
+                      shakeX = Random.nextInt(-1, 2) * px * strength
+                      shakeY = Random.nextInt(-1, 2) * px * strength * 0.5f
+                  }
+
+                  val left = pad + shakeX
+                  val top = pad + bob + shakeY
+                  val dst = RectF(left, top, left + sw * px, top + sh * px)
+
+                  // particles
+                  if (transforming) {
+                      emitParticles(2)
+                      if (!burstDone && p >= 0.55f) {
+                          emitParticles(60)
+                          burstDone = true
+                      }
+                  } else if (mode == Mode.BEAST && Random.nextInt(4) == 0) {
+                      emitParticles(1)
+                  }
+                  updateParticles(dt)
+
+                  // red aura behind the sprite
+                  if (b > 0.05f) {
+                      val pulse = 0.5f + 0.5f * sin(t * 9f)
+                      val grow = px * (2f + 1.5f * pulse)
+                      val aura = RectF(dst.left - grow, dst.top - grow, dst.right + grow, dst.bottom + grow)
+                      spritePaint.colorFilter = flatFilter(255, 30, 20)
+                      spritePaint.alpha = (b * (70 + 60 * pulse)).roundToInt().coerceIn(0, 255)
+                      canvas.drawBitmap(sprite, null, aura, spritePaint)
+                  }
+
+                  // jittery after-images in beast mode
+                  if (b > 0.6f) {
+                      if (now - jitterAt > 110) {
+                          jitterAt = now
+                          jitterX = Random.nextInt(-3, 4) * px
+                          jitterY = Random.nextInt(-2, 3) * px
+                      }
+                      spritePaint.colorFilter = tintFilter(1f)
+                      spritePaint.alpha = (70 * b).roundToInt()
+                      canvas.drawBitmap(sprite, null, RectF(dst).apply { offset(jitterX, jitterY) }, spritePaint)
+                      spritePaint.alpha = (40 * b).roundToInt()
+                      canvas.drawBitmap(sprite, null, RectF(dst).apply { offset(-jitterX * 1.6f, -jitterY * 1.6f) }, spritePaint)
+                  }
+
+                  // main sprite with red tint
+                  spritePaint.colorFilter = tintFilter(b)
+                  spritePaint.alpha = 255
+                  canvas.drawBitmap(sprite, null, dst, spritePaint)
+
+                  // white flash at the moment of change
+                  if (transforming) {
+                      val flash = max(0f, 1f - abs(p - 0.55f) / 0.12f)
+                      if (flash > 0f) {
+                          spritePaint.colorFilter = flatFilter(255, 255, 255)
+                          spritePaint.alpha = (flash * 255).roundToInt()
+                          canvas.drawBitmap(sprite, null, dst, spritePaint)
+                      }
+                  }
+                  spritePaint.colorFilter = null
+                  spritePaint.alpha = 255
+
+                  // glowing eyes
+                  if (b > 0.5f) {
+                      val glow = ((b - 0.5f) * 2f).coerceIn(0f, 1f)
+                      val pulse = 0.65f + 0.35f * sin(t * 12f)
+                      drawEye(canvas, dst, greenEyeX, greenEyeY, 0xFF3CFF6A.toInt(), glow * pulse)
+                      drawEye(canvas, dst, blueEyeX, blueEyeY, 0xFF3C8CFF.toInt(), glow * pulse)
+                  }
+
+                  // particles on top
+                  for (pt in particles) {
+                      val size = px * (1f + pt.life * 1.5f)
+                      fxPaint.color = pt.color
+                      fxPaint.alpha = (255 * pt.life.coerceIn(0f, 1f)).roundToInt()
+                      canvas.drawRect(pt.x, pt.y, pt.x + size, pt.y + size, fxPaint)
+                  }
+
+                  postInvalidateDelayed(33)
+              }
+
+              private fun drawEye(canvas: Canvas, dst: RectF, ex: Int, ey: Int, color: Int, strength: Float) {
+                  val x = dst.left + ex * px
+                  val y = dst.top + ey * px
+                  fxPaint.color = color
+                  fxPaint.alpha = (70 * strength).roundToInt()
+                  canvas.drawRect(x - px * 1.5f, y - px * 1.5f, x + px * 3.5f, y + px * 3.5f, fxPaint)
+                  fxPaint.alpha = (255 * strength).roundToInt()
+                  canvas.drawRect(x, y, x + px * 2f, y + px * 2f, fxPaint)
+              }
+
+              // ---------------- touch ----------------
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          downX = e.rawX
+                          downY = e.rawY
+                          lastX = e.rawX
+                          lastY = e.rawY
+                          dragging = false
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          if (!dragging && hypot(e.rawX - downX, e.rawY - downY) > touchSlop) {
+                              dragging = true
+                          }
+                          if (dragging) {
+                              onMove?.invoke((e.rawX - lastX).roundToInt(), (e.rawY - lastY).roundToInt())
+                              lastX = e.rawX
+                              lastY = e.rawY
+                          }
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          if (!dragging) onTap()
+                      }
+                  }
+                  return true
+              }
+          }
+          EOF_FILE
+          cat > src/main/kotlin/com/example/pet/SpriteData.kt <<'EOF_FILE'
+          package com.example.pet
+
+          object SpriteData {
+              const val NORMAL = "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"
+          }
+          EOF_FILE
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floating-pet-apk
+          path: build/outputs/apk/debug/*.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: Floating Pet APK
+          files: build/outputs/apk/debug/*.apk
